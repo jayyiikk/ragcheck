@@ -9,13 +9,14 @@ from typing import Any
 import httpx
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from ragcheck.benchmarks.squad_bench import load_squad_corpus
 from ragcheck.eval.faithfulness import audit_faithfulness, is_abstention
-from ragcheck.retrieval.hybrid import HybridRetriever, Passage
+from ragcheck.retrieval.hybrid import Passage
+from ragcheck.retrieval.scaled_engine import ScaledRetrievalEngine
 
 
 def _resolve_frontend_dist() -> Path:
@@ -40,17 +41,31 @@ def create_app(
         for _, r in unans.iterrows():
             samples_list.append({"question": str(r["question"]), "answerable": False, "title": str(r["title"])})
 
-    retriever = HybridRetriever(passages, svd_dim=128)
+    retriever = ScaledRetrievalEngine(passages)
+    reranker_path = raw_dir.parent / "stage2_reranker.joblib"
+    retriever.load_reranker(reranker_path)
+    counters = {"queries_total": 0, "abstained_total": 0, "gated_total": 0}
 
     async def health(_: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok", "passages": len(passages), "ollama_model": ollama_model})
+        return JSONResponse(
+            {
+                "status": "ok",
+                "passages": len(passages),
+                "reranker_loaded": retriever._reranker is not None,
+                "ollama_model": ollama_model,
+            }
+        )
 
     async def samples(_: Request) -> JSONResponse:
         return JSONResponse({"samples": samples_list})
 
     async def benchmarks(_: Request) -> JSONResponse:
         out: dict[str, Any] = {}
-        for key, fname in [("retrieval", "retrieval_report.json"), ("ollama", "ollama_hallucination_report.json")]:
+        for key, fname in [
+            ("retrieval", "retrieval_report.json"),
+            ("scaled_20k", "scaled_20k_report.json"),
+            ("ollama", "ollama_hallucination_report.json"),
+        ]:
             p = raw_dir.parent / fname
             if p.exists():
                 out[key] = json.loads(p.read_text(encoding="utf-8"))
@@ -62,14 +77,17 @@ def create_app(
         except Exception:
             return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
         query = str(body.get("query", "")).strip()
-        if not query:
-            return JSONResponse({"error": "query is required"}, status_code=400)
-        mode = str(body.get("mode", "hybrid"))
-        if mode not in ("bm25", "dense", "hybrid"):
-            return JSONResponse({"error": "mode must be bm25, dense, or hybrid"}, status_code=400)
-        top_k = max(1, min(int(body.get("top_k", 5)), 10))
+        if not query or len(query) > 2000:
+            return JSONResponse({"error": "query is required (max 2000 chars)"}, status_code=400)
+        mode = str(body.get("mode", "reranked"))
+        if mode not in ("bm25", "tfidf", "dense", "weighted_rrf", "hybrid", "reranked"):
+            return JSONResponse({"error": "Invalid mode"}, status_code=400)
+        try:
+            top_k = max(1, min(int(body.get("top_k", 5)), 10))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "top_k must be an integer"}, status_code=400)
         t0 = time.perf_counter()
-        chunks = retriever.search(query, top_k=top_k, mode=mode)  # type: ignore[arg-type]
+        chunks = retriever.search(query, top_k=top_k, mode=mode)
         dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return JSONResponse({"mode": mode, "latency_ms": dt_ms, "chunks": [asdict(c) for c in chunks]})
 
@@ -79,11 +97,11 @@ def create_app(
         except Exception:
             return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
         query = str(body.get("query", "")).strip()
-        if not query:
-            return JSONResponse({"error": "query is required"}, status_code=400)
-        mode = str(body.get("mode", "hybrid"))
-        if mode not in ("bm25", "dense", "hybrid"):
-            mode = "hybrid"
+        if not query or len(query) > 2000:
+            return JSONResponse({"error": "query is required (max 2000 chars)"}, status_code=400)
+        mode = str(body.get("mode", "reranked"))
+        if mode not in ("bm25", "tfidf", "dense", "weighted_rrf", "hybrid", "reranked"):
+            mode = "reranked"
         grounded = bool(body.get("grounded", True))
 
         t0 = time.perf_counter()
@@ -124,6 +142,11 @@ def create_app(
         audit = audit_faithfulness(answer, ctx_texts)
         gated = bool(grounded and not audit.abstained and audit.faithfulness_score < 0.5)
         final_answer = "Not found in context." if gated else answer
+        counters["queries_total"] += 1
+        if gated:
+            counters["gated_total"] += 1
+        if is_abstention(final_answer):
+            counters["abstained_total"] += 1
 
         return JSONResponse(
             {
@@ -142,6 +165,23 @@ def create_app(
             }
         )
 
+    async def metrics(_: Request) -> PlainTextResponse:
+        lines = [
+            "# HELP ragcheck_passages_indexed Total indexed corpus passages",
+            "# TYPE ragcheck_passages_indexed gauge",
+            f"ragcheck_passages_indexed {len(passages)}",
+            "# HELP ragcheck_queries_total Total /api/ask queries processed",
+            "# TYPE ragcheck_queries_total counter",
+            f"ragcheck_queries_total {counters['queries_total']}",
+            "# HELP ragcheck_abstained_total Total queries abstained cleanly",
+            "# TYPE ragcheck_abstained_total counter",
+            f"ragcheck_abstained_total {counters['abstained_total']}",
+            "# HELP ragcheck_gated_hallucinations_total Total ungrounded answers blocked by faithfulness gate",
+            "# TYPE ragcheck_gated_hallucinations_total counter",
+            f"ragcheck_gated_hallucinations_total {counters['gated_total']}",
+        ]
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
     dist_dir = _resolve_frontend_dist()
 
     async def serve_spa(_: Request) -> HTMLResponse | FileResponse:
@@ -156,6 +196,7 @@ def create_app(
         Route("/api/benchmarks", benchmarks),
         Route("/api/search", search, methods=["POST"]),
         Route("/api/ask", ask, methods=["POST"]),
+        Route("/metrics", metrics),
     ]
     if (dist_dir / "assets").exists():
         routes.append(Mount("/assets", app=StaticFiles(directory=dist_dir / "assets"), name="assets"))

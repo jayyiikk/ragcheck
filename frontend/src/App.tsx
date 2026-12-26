@@ -48,7 +48,7 @@ interface SampleQ {
 
 export default function App() {
   const [query, setQuery] = useState("In what country is Normandy located?");
-  const [mode, setMode] = useState<"hybrid" | "bm25" | "dense">("hybrid");
+  const [mode, setMode] = useState<"reranked" | "bm25" | "weighted_rrf" | "tfidf">("reranked");
   const [grounded, setGrounded] = useState(true);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<AskResponse | null>(null);
@@ -91,7 +91,8 @@ export default function App() {
     }
   };
 
-  const retMetrics = bench.retrieval?.retrievers;
+  const s20 = bench.scaled_20k?.retrievers;
+  const retMetrics = s20 ?? bench.retrieval?.retrievers;
   const ollMetrics = bench.ollama;
 
   return (
@@ -117,23 +118,28 @@ export default function App() {
         {/* Summary Benchmark Strip */}
         <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
           <div className="rounded-3xl bg-[#14161a] p-5 text-white">
-            <div className="font-mono text-[11px] text-neutral-400">Hybrid RRF Recall@5</div>
+            <div className="font-mono text-[11px] text-neutral-400">
+              {s20 ? "2-Stage Reranker Recall@5 (20k)" : "Hybrid RRF Recall@5"}
+            </div>
             <div className="mt-2 font-display text-3xl font-extrabold tabular-nums">
-              {retMetrics ? `${(retMetrics.hybrid.recall_at_5 * 100).toFixed(1)}%` : "—"}
+              {retMetrics ? `${((s20 ? s20.reranked.recall_at_5 : retMetrics.hybrid.recall_at_5) * 100).toFixed(1)}%` : "—"}
             </div>
             <div className="mt-1 font-mono text-[11px] text-neutral-400">
-              vs BM25 {retMetrics ? `${(retMetrics.bm25.recall_at_5 * 100).toFixed(1)}%` : "—"} · Dense{" "}
-              {retMetrics ? `${(retMetrics.dense.recall_at_5 * 100).toFixed(1)}%` : "—"}
+              vs CSR BM25 {retMetrics ? `${(retMetrics.bm25.recall_at_5 * 100).toFixed(1)}%` : "—"} ·{" "}
+              {s20 ? `R@1 ${(s20.reranked.recall_at_1 * 100).toFixed(1)}%` : ""}
             </div>
           </div>
 
           <div className="rounded-3xl border border-neutral-200/90 bg-white p-5">
-            <div className="font-mono text-[11px] text-neutral-500">Hybrid RRF MRR@10</div>
+            <div className="font-mono text-[11px] text-neutral-500">
+              {s20 ? "2-Stage Reranker MRR@10" : "Hybrid RRF MRR@10"}
+            </div>
             <div className="mt-2 font-display text-3xl font-extrabold tabular-nums text-[#14161a]">
-              {retMetrics ? `${(retMetrics.hybrid.mrr_at_10 * 100).toFixed(1)}%` : "—"}
+              {retMetrics ? `${((s20 ? s20.reranked.mrr_at_10 : retMetrics.hybrid.mrr_at_10) * 100).toFixed(1)}%` : "—"}
             </div>
             <div className="mt-1 font-mono text-[11px] text-neutral-400">
-              p50 {retMetrics ? `${retMetrics.hybrid.p50_latency_ms} ms` : "—"} (n=2,000 queries)
+              p50 {retMetrics ? `${s20 ? s20.reranked.p50_latency_ms : retMetrics.hybrid.p50_latency_ms} ms` : "—"} (
+              {s20 ? "n=5,000 queries" : "n=2,000 queries"})
             </div>
           </div>
 
@@ -174,7 +180,7 @@ export default function App() {
               className="h-10 min-w-[260px] flex-1 rounded-full border border-neutral-300 bg-[#f9f9f7] px-4 text-sm text-[#14161a] focus:border-[#14161a] focus:bg-white focus:outline-none"
             />
             <div className="flex rounded-full border border-neutral-200 bg-neutral-100 p-1 text-xs">
-              {(["hybrid", "bm25", "dense"] as const).map((m) => (
+              {(["reranked", "bm25", "weighted_rrf", "tfidf"] as const).map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -183,7 +189,7 @@ export default function App() {
                     mode === m ? "bg-[#14161a] text-white" : "text-neutral-600 hover:text-[#14161a]"
                   }`}
                 >
-                  {m}
+                  {m === "weighted_rrf" ? "RRF" : m}
                 </button>
               ))}
             </div>
@@ -230,8 +236,15 @@ export default function App() {
           {error && <p className="mt-3 text-xs font-medium text-[#d9381e]">{error}</p>}
         </form>
 
-        {/* Results Split: Retrieved Passages + Claim-Level Faithfulness Audit */}
-        {result && (
+        {/* Results Split or Initial Empty State */}
+        {!result ? (
+          <div className="rounded-3xl border border-dashed border-neutral-300 bg-white/70 p-10 text-center">
+            <p className="font-display text-base font-bold text-[#14161a]">Ready to Retrieve &amp; Verify</p>
+            <p className="mx-auto mt-1.5 max-w-md text-xs text-neutral-500">
+              Click <strong>Retrieve &amp; Verify</strong> above or pick any green (answerable) / red (unanswerable) SQuAD v2 chip to compare 2-stage reranking and live Ollama claim-level faithfulness.
+            </p>
+          </div>
+        ) : (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_420px]">
             {/* Left: Retrieved Passages */}
             <div className="space-y-3">
@@ -290,9 +303,10 @@ export default function App() {
                 <div className="font-mono text-[10px] uppercase tracking-wider text-neutral-500">Final Answer</div>
                 <p className="mt-1.5 text-sm leading-relaxed text-white">{result.final_answer}</p>
                 {result.gated_to_abstain && (
-                  <p className="mt-2 font-mono text-[11px] text-amber-300">
-                    Gate triggered: raw answer had &lt;50% claim support and was blocked.
-                  </p>
+                  <div className="mt-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 font-mono text-[10px] text-amber-200">
+                    <div>Gate blocked ungrounded draft:</div>
+                    <div className="mt-1 text-neutral-300">&quot;{result.raw_answer}&quot;</div>
+                  </div>
                 )}
               </div>
 

@@ -17,7 +17,7 @@ from sklearn.linear_model import LogisticRegression
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from ragcheck.retrieval.hybrid import Passage, tokenize
+from ragcheck.retrieval.hybrid import Passage, RetrievedChunk, tokenize
 
 SQUAD_TRAIN_URL = (
     "https://huggingface.co/api/datasets/rajpurkar/squad_v2/parquet/squad_v2/train/0.parquet"
@@ -161,6 +161,95 @@ class ScaledRetrievalEngine:
         order = np.argsort(-probs)
         return [rerank_pool[int(i)] for i in order[:top_k]]
 
+    def search(self, query: str, top_k: int = 5, mode: str = "reranked") -> list[RetrievedChunk]:
+        """Return full RetrievedChunk objects with calibrated scores and stage ranks."""
+        bm25_s = self._scores_bm25(query)
+        tfidf_s = self._scores_tfidf(query)
+        pool = min(30, self._n)
+        b_top = self._top_k_indices(bm25_s, pool)
+        t_top = self._top_k_indices(tfidf_s, pool)
+        b_rank = {int(d): r + 1 for r, d in enumerate(b_top)}
+        t_rank = {int(d): r + 1 for r, d in enumerate(t_top)}
+
+        if mode == "bm25":
+            ids = [int(i) for i in b_top[:top_k]]
+            return [
+                RetrievedChunk(
+                    doc_id=self.passages[i].doc_id,
+                    title=self.passages[i].title,
+                    text=self.passages[i].text,
+                    score=round(float(bm25_s[i]), 4),
+                    bm25_rank=b_rank.get(i),
+                    dense_rank=t_rank.get(i),
+                )
+                for i in ids
+            ]
+        if mode in ("tfidf", "dense"):
+            ids = [int(i) for i in t_top[:top_k]]
+            return [
+                RetrievedChunk(
+                    doc_id=self.passages[i].doc_id,
+                    title=self.passages[i].title,
+                    text=self.passages[i].text,
+                    score=round(float(tfidf_s[i]), 4),
+                    bm25_rank=b_rank.get(i),
+                    dense_rank=t_rank.get(i),
+                )
+                for i in ids
+            ]
+
+        cands = list(set(b_rank) | set(t_rank))
+        rrf_scores = {
+            d: (0.70 / (60 + b_rank[d]) if d in b_rank else 0.0)
+            + (0.30 / (60 + t_rank[d]) if d in t_rank else 0.0)
+            for d in cands
+        }
+        cands.sort(key=lambda d: -rrf_scores[d])
+        if mode in ("weighted_rrf", "hybrid") or self._reranker is None:
+            return [
+                RetrievedChunk(
+                    doc_id=self.passages[i].doc_id,
+                    title=self.passages[i].title,
+                    text=self.passages[i].text,
+                    score=round(float(rrf_scores[i]), 5),
+                    bm25_rank=b_rank.get(i),
+                    dense_rank=t_rank.get(i),
+                )
+                for i in cands[:top_k]
+            ]
+
+        rerank_pool = cands[: min(20, len(cands))]
+        feats = self._pair_features(query, rerank_pool, bm25_s, tfidf_s)
+        probs = self._reranker.predict_proba(feats)[:, 1]
+        order = np.argsort(-probs)
+        return [
+            RetrievedChunk(
+                doc_id=self.passages[rerank_pool[int(idx)]].doc_id,
+                title=self.passages[rerank_pool[int(idx)]].title,
+                text=self.passages[rerank_pool[int(idx)]].text,
+                score=round(float(probs[int(idx)]), 4),
+                bm25_rank=b_rank.get(rerank_pool[int(idx)]),
+                dense_rank=t_rank.get(rerank_pool[int(idx)]),
+            )
+            for idx in order[:top_k]
+        ]
+
+    def save_reranker(self, path: Path) -> None:
+        if self._reranker is None:
+            return
+        import joblib
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self._reranker, path)
+
+    def load_reranker(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        import joblib
+
+        self._reranker = joblib.load(path)
+        return True
+
 
 def run_20k_scaled_benchmark(
     raw_dir: Path,
@@ -203,6 +292,7 @@ def run_20k_scaled_benchmark(
     t_rr0 = time.perf_counter()
     engine.fit_reranker(train_pairs)
     rerank_train_s = round(time.perf_counter() - t_rr0, 2)
+    engine.save_reranker(report_out.parent / "stage2_reranker.joblib")
 
     # Evaluate on 5,000 held-out SQuAD v2 validation queries
     va_ans = va_df[va_df["answers"].map(lambda a: len(a["text"]) > 0)]

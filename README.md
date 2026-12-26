@@ -48,7 +48,9 @@ Evaluated live against a local Ollama daemon on **40 real `SQuAD v2` questions**
 | Naive Unguarded RAG | `10.0%` (`2/20`) | `79.1%` | `16.4%` |
 | **Grounded Prompt + Faithfulness Gate** | **`80.0%` (`16/20`)** | **`100.0%`** | `12.5%` |
 
-*Key Takeaway:* Without explicit grounding instructions and claim-level verification, `llama3.2:1b` hallucinated on **90% of unanswerable SQuAD v2 questions**. Grounding + claim verification increased correct refusal **8× (`10% → 80%`)** and raised mean claim faithfulness to **`100.0%`**, at the cost of a small drop in answerable Token-F1 (`16.4% → 12.5%`) from conservative abstentions on a 1B model.
+*Key Takeaway:* Without explicit grounding instructions and claim-level verification, `llama3.2:1b` hallucinated on **90% of unanswerable SQuAD v2 questions**. Grounding + claim verification increased correct refusal **8× (`10% → 80%`)** and raised mean claim faithfulness to **`100.0%`**, at the cost of a small drop in answerable Token-F1 (`16.4% → 12.5%`, where full-sentence LLM replies are penalized against short SQuAD span answers).
+
+> **Known Limitation of Lexical Faithfulness Checks:** `audit_faithfulness` combines content-token overlap, ungrounded-number checks, and explicit negation-polarity mismatch detection. While fast and zero-GPU, subtle synonym paraphrases or multi-clause discourse contradictions still require a neural NLI cross-encoder (e.g., `DeBERTa-v3-mnli`) in high-stakes deployments.
 
 ![Live Ollama Hallucination and Faithfulness Evaluation](docs/figures/02_live_hallucination_eval.png)
 

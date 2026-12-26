@@ -19,6 +19,7 @@ ABSTAIN_RE = re.compile(
 SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+NEGATION_RE = re.compile(r"\b(not|never|no|none|neither|nor|cannot|can't|didn't|doesn't|wasn't|weren't|isn't|aren't|without)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -66,6 +67,7 @@ def audit_faithfulness(answer: str, context_chunks: list[str], support_threshold
     joined_ctx = " ".join(context_chunks)
     ctx_tokens = _content_tokens(joined_ctx)
     ctx_nums = set(NUM_RE.findall(joined_ctx))
+    ctx_sents = [s.strip() for chunk in context_chunks for s in SENT_SPLIT_RE.split(chunk) if len(s.strip()) >= 4]
 
     raw_sents = [s.strip() for s in SENT_SPLIT_RE.split(cleaned) if len(s.strip()) >= 4]
     if not raw_sents:
@@ -82,9 +84,22 @@ def audit_faithfulness(answer: str, context_chunks: list[str], support_threshold
         else:
             score = len(c_toks & ctx_tokens) / len(c_toks)
 
-        supported = (score >= support_threshold) and (len(ungrounded_nums) == 0)
+        # Check negation polarity against best-matching context sentence
+        negation_mismatch = False
+        if ctx_sents and c_toks:
+            best_ctx = max(ctx_sents, key=lambda cs: len(_content_tokens(cs) & c_toks))
+            overlap_ratio = len(_content_tokens(best_ctx) & c_toks) / max(len(c_toks), 1)
+            if overlap_ratio >= 0.45:
+                claim_neg = bool(NEGATION_RE.search(sent))
+                ctx_neg = bool(NEGATION_RE.search(best_ctx))
+                if claim_neg != ctx_neg:
+                    negation_mismatch = True
+
+        supported = (score >= support_threshold) and (len(ungrounded_nums) == 0) and (not negation_mismatch)
         if ungrounded_nums:
             reason = f"Introduces ungrounded numeric value(s): {', '.join(ungrounded_nums)}"
+        elif negation_mismatch:
+            reason = "Negation polarity mismatch against best-matching context sentence"
         elif not supported:
             reason = f"Low context grounding overlap ({score:.0%} < {support_threshold:.0%})"
         else:
@@ -130,3 +145,15 @@ def squad_token_f1(prediction: str, gold_answers: list[str]) -> float:
         rec = common / len(gold_toks)
         best = max(best, 2 * prec * rec / (prec + rec))
     return round(best, 4)
+
+
+def squad_span_containment(prediction: str, gold_answers: list[str]) -> float:
+    """1.0 if any normalized gold answer span appears inside a full-sentence LLM prediction."""
+    if not gold_answers:
+        return 1.0 if is_abstention(prediction) else 0.0
+    pred_norm = " ".join(TOKEN_RE.findall(prediction.lower()))
+    for gold in gold_answers:
+        gold_norm = " ".join(TOKEN_RE.findall(gold.lower()))
+        if gold_norm and gold_norm in pred_norm:
+            return 1.0
+    return 0.0

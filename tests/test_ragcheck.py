@@ -30,6 +30,15 @@ def test_faithfulness_auditor_flags_ungrounded_numbers_and_hallucinations():
     assert bad.hallucinated_claims == 1
     assert "1924" in bad.claims[0].ungrounded_numbers
 
+    # Negation polarity flip must be caught as hallucination
+    neg_flip = audit_faithfulness("The Eiffel Tower in Paris was not completed in 1889.", ctx)
+    assert neg_flip.hallucinated_claims == 1
+    assert "Negation" in neg_flip.claims[0].reason
+
+    from ragcheck.eval.faithfulness import squad_span_containment
+
+    assert squad_span_containment("The Eiffel Tower was completed in 1889.", ["1889"]) == 1.0
+
     abstain = audit_faithfulness("Not found in context.", ctx)
     assert abstain.abstained is True
     assert is_abstention("Not found in context.") is True
@@ -45,13 +54,18 @@ def test_ragcheck_api_search_and_ask_endpoints():
     app = create_app(passages_override=passages, ollama_url="http://127.0.0.1:19999")
     with TestClient(app) as client:
         assert client.get("/api/health").json()["passages"] == 3
-        s = client.post("/api/search", json={"query": "rate limiting status code", "mode": "hybrid", "top_k": 2})
+        s = client.post("/api/search", json={"query": "rate limiting status code", "mode": "reranked", "top_k": 2})
         assert s.status_code == 200
         assert s.json()["chunks"][0]["doc_id"] == 0
+        assert client.post("/api/search", json={"query": "rate limiting", "top_k": "bad"}).status_code == 400
 
-        a = client.post("/api/ask", json={"query": "What is HTTP 429?", "mode": "hybrid", "grounded": True})
+        a = client.post("/api/ask", json={"query": "What is HTTP 429?", "mode": "reranked", "grounded": True})
         assert a.status_code == 200
         assert "faithfulness" in a.json()
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "ragcheck_queries_total 1" in prom.text
 
 
 def test_scaled_csr_engine_and_stage2_reranker():
