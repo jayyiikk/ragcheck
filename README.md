@@ -23,6 +23,22 @@ Evaluated over all **1,204 unique Wikipedia passages** in the `SQuAD v2` validat
 
 ![SQuAD v2 2,000-Query Retrieval Benchmark](docs/figures/01_retrieval_benchmark.png)
 
+### 1B. V2 Scaled Benchmark: `5,000` Held-Out Queries over `20,233` Passages (`python -m ragcheck.cli bench-20k`)
+
+Scaled 16.8× by indexing all unique Wikipedia passages from both `SQuAD v2 train + validation` (`20,233` passages, index build `11.3s`), replacing Python BM25 loops with a precomputed `scipy.sparse` CSR matrix multiply (`4.51 ms` p50), and training a 6-feature Stage-2 cross-feature reranker strictly on `1,500` `SQuAD v2 train` queries (zero validation leakage):
+
+| Stage / Retriever (`20,233` Passages, `n = 5,000` Queries) | Recall@1 | Recall@5 | MRR@10 | NDCG@10 | p50 Latency | p95 Latency |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2-Stage Cross-Feature Reranker** | **`71.4%`** | **`85.8%`** | **`0.7765`** | **`0.8052`** | `12.70 ms` | `13.69 ms` |
+| Vectorized CSR BM25 | `68.6%` | `85.3%` | `0.7588` | `0.7919` | **`4.51 ms`** | **`5.33 ms`** |
+| Weighted RRF (`0.70 BM25 + 0.30 TF-IDF`) | `64.9%` | `82.7%` | `0.7261` | `0.7622` | `12.28 ms` | `13.17 ms` |
+| Sparse TF-IDF (1–2gram) | `53.4%` | `73.4%` | `0.6212` | `0.6654` | `11.75 ms` | `13.13 ms` |
+
+- **Automated CI Gate (`python -m ragcheck.cli ci-gate`):** `PASS` (`Recall@5 = 0.8582 >= 0.75`, `MRR@10 = 0.7765 >= 0.65`).
+- **Docker Compose Stack:** Multi-stage `Dockerfile` + `docker-compose.yml` (RAGCheck + Ollama).
+
+![RAGCheck V2 20,233-Passage Scaled Benchmark](docs/figures/03_scaled_20k_reranker_benchmark.png)
+
 ### 2. Live Local Ollama (`llama3.2:1b`) Hallucination & Faithfulness Eval (`python -m ragcheck.cli bench-ollama`)
 
 Evaluated live against a local Ollama daemon on **40 real `SQuAD v2` questions** (`20` answerable + `20` unanswerable, `p50 = 668.7 ms`):

@@ -52,3 +52,19 @@ def test_ragcheck_api_search_and_ask_endpoints():
         a = client.post("/api/ask", json={"query": "What is HTTP 429?", "mode": "hybrid", "grounded": True})
         assert a.status_code == 200
         assert "faithfulness" in a.json()
+
+
+def test_scaled_csr_engine_and_stage2_reranker():
+    from ragcheck.retrieval.scaled_engine import ScaledRetrievalEngine
+
+    passages = [
+        Passage(0, "PostgreSQL", "PostgreSQL uses port 5432 by default and supports MVCC."),
+        Passage(1, "Redis", "Redis runs on port 6379 for in-memory key-value caching."),
+        Passage(2, "Kafka", "Apache Kafka partitions streaming events by key."),
+        Passage(3, "DuckDB", "DuckDB executes vectorized OLAP SQL queries over Parquet."),
+    ]
+    eng = ScaledRetrievalEngine(passages)
+    eng.fit_reranker([("default port for PostgreSQL", 0), ("in-memory cache port 6379", 1)])
+    for mode in ("bm25", "tfidf", "weighted_rrf", "reranked"):
+        ids = eng.retrieve_ids("Which port does PostgreSQL use by default?", top_k=2, mode=mode)
+        assert ids[0] == 0
