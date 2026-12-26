@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+from starlette.testclient import TestClient
+
+from ragcheck.api.app import create_app
+from ragcheck.eval.faithfulness import audit_faithfulness, is_abstention, squad_token_f1
+from ragcheck.retrieval.hybrid import HybridRetriever, Passage
+
+
+def test_hybrid_rrf_retriever_ranks_relevant_passage_first():
+    passages = [
+        Passage(0, "PostgreSQL", "PostgreSQL uses port 5432 by default and supports MVCC snapshot isolation."),
+        Passage(1, "Redis", "Redis is an in-memory key-value store running on default port 6379."),
+        Passage(2, "Kafka", "Apache Kafka stores partitioned event logs with configurable retention."),
+        Passage(3, "DuckDB", "DuckDB is an in-process columnar OLAP SQL engine optimized for Parquet."),
+    ]
+    ret = HybridRetriever(passages, svd_dim=3)
+    for mode in ("bm25", "dense", "hybrid"):
+        hits = ret.search("Which port does PostgreSQL use by default?", top_k=2, mode=mode)
+        assert hits[0].doc_id == 0
+
+
+def test_faithfulness_auditor_flags_ungrounded_numbers_and_hallucinations():
+    ctx = ["The Eiffel Tower in Paris was completed in 1889 and stands 330 meters tall."]
+    good = audit_faithfulness("The Eiffel Tower in Paris was completed in 1889.", ctx)
+    assert good.faithfulness_score == 1.0
+    assert good.hallucinated_claims == 0
+
+    bad = audit_faithfulness("The Eiffel Tower was completed in 1924 and costs 500 million euros.", ctx)
+    assert bad.hallucinated_claims == 1
+    assert "1924" in bad.claims[0].ungrounded_numbers
+
+    abstain = audit_faithfulness("Not found in context.", ctx)
+    assert abstain.abstained is True
+    assert is_abstention("Not found in context.") is True
+    assert squad_token_f1("1889", ["1889"]) == 1.0
+
+
+def test_ragcheck_api_search_and_ask_endpoints():
+    passages = [
+        Passage(0, "HTTP", "HTTP 429 indicates Too Many Requests for rate limiting."),
+        Passage(1, "DNS", "DNS resolves domain names to IP addresses."),
+        Passage(2, "TLS", "TLS encrypts HTTP traffic over HTTPS connections."),
+    ]
+    app = create_app(passages_override=passages, ollama_url="http://127.0.0.1:19999")
+    with TestClient(app) as client:
+        assert client.get("/api/health").json()["passages"] == 3
+        s = client.post("/api/search", json={"query": "rate limiting status code", "mode": "hybrid", "top_k": 2})
+        assert s.status_code == 200
+        assert s.json()["chunks"][0]["doc_id"] == 0
+
+        a = client.post("/api/ask", json={"query": "What is HTTP 429?", "mode": "hybrid", "grounded": True})
+        assert a.status_code == 200
+        assert "faithfulness" in a.json()
