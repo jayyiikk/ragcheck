@@ -63,9 +63,13 @@ def test_ragcheck_api_search_and_ask_endpoints():
         assert a.status_code == 200
         assert "faithfulness" in a.json()
 
+        cmp_res = client.post("/api/compare", json={"query": "What is HTTP 429?", "mode": "reranked"})
+        assert cmp_res.status_code == 200
+        assert "naive" in cmp_res.json() and "grounded" in cmp_res.json()
+
         prom = client.get("/metrics")
         assert prom.status_code == 200
-        assert "ragcheck_queries_total 1" in prom.text
+        assert "ragcheck_queries_total 3" in prom.text
 
 
 def test_scaled_csr_engine_and_stage2_reranker():

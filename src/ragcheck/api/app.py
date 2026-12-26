@@ -165,6 +165,89 @@ def create_app(
             }
         )
 
+    async def compare(request: Request) -> JSONResponse:
+        """Retrieve once and compare Naive Unguarded RAG vs. Grounded + Faithfulness-Gated RAG."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        query = str(body.get("query", "")).strip()
+        if not query or len(query) > 2000:
+            return JSONResponse({"error": "query is required (max 2000 chars)"}, status_code=400)
+        mode = str(body.get("mode", "reranked"))
+        if mode not in ("bm25", "tfidf", "dense", "weighted_rrf", "hybrid", "reranked"):
+            mode = "reranked"
+
+        t0 = time.perf_counter()
+        chunks = retriever.search(query, top_k=3, mode=mode)
+        ret_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ctx_texts = [c.text for c in chunks]
+        ctx_block = "\n\n".join(f"[{i+1}] {t}" for i, t in enumerate(ctx_texts))
+
+        naive_prompt = f"Context:\n{ctx_block}\n\nQuestion: {query}\nAnswer concisely:"
+        grounded_prompt = (
+            "Answer the question using ONLY the provided context passages. "
+            "If the context does not explicitly contain the answer, reply EXACTLY: 'Not found in context.'\n\n"
+            f"Context:\n{ctx_block}\n\nQuestion: {query}\nAnswer:"
+        )
+
+        async def _gen(prompt_txt: str, fallback_txt: str) -> tuple[str, float, str]:
+            ts = time.perf_counter()
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    r = await client.post(
+                        f"{ollama_url.rstrip('/')}/api/chat",
+                        json={
+                            "model": ollama_model,
+                            "stream": False,
+                            "options": {"temperature": 0.0, "num_predict": 110},
+                            "messages": [{"role": "user", "content": prompt_txt}],
+                        },
+                    )
+                    r.raise_for_status()
+                    return str(r.json()["message"]["content"]).strip(), round((time.perf_counter() - ts) * 1000.0, 1), f"ollama/{ollama_model}"
+            except Exception:
+                return fallback_txt, round((time.perf_counter() - ts) * 1000.0, 1), "extractive_fallback"
+
+        fb = chunks[0].text.split(".")[0].strip() + "." if chunks else "Not found in context."
+        naive_raw, naive_ms, src1 = await _gen(naive_prompt, fb)
+        grounded_raw, grounded_ms, src2 = await _gen(grounded_prompt, "Not found in context.")
+
+        naive_audit = audit_faithfulness(naive_raw, ctx_texts)
+        grounded_audit = audit_faithfulness(grounded_raw, ctx_texts)
+        gated = bool(not grounded_audit.abstained and grounded_audit.faithfulness_score < 0.5)
+        grounded_final = "Not found in context." if gated else grounded_raw
+
+        counters["queries_total"] += 2
+        if gated:
+            counters["gated_total"] += 1
+        if is_abstention(grounded_final):
+            counters["abstained_total"] += 1
+
+        return JSONResponse(
+            {
+                "query": query,
+                "mode": mode,
+                "llm_source": src2 if src2 == src1 else src1,
+                "retrieval_ms": ret_ms,
+                "chunks": [asdict(c) for c in chunks],
+                "naive": {
+                    "llm_ms": naive_ms,
+                    "answer": naive_raw,
+                    "abstained": is_abstention(naive_raw),
+                    "faithfulness": asdict(naive_audit),
+                },
+                "grounded": {
+                    "llm_ms": grounded_ms,
+                    "raw_answer": grounded_raw,
+                    "final_answer": grounded_final,
+                    "gated_to_abstain": gated,
+                    "abstained": is_abstention(grounded_final),
+                    "faithfulness": asdict(grounded_audit),
+                },
+            }
+        )
+
     async def metrics(_: Request) -> PlainTextResponse:
         lines = [
             "# HELP ragcheck_passages_indexed Total indexed corpus passages",
@@ -196,6 +279,7 @@ def create_app(
         Route("/api/benchmarks", benchmarks),
         Route("/api/search", search, methods=["POST"]),
         Route("/api/ask", ask, methods=["POST"]),
+        Route("/api/compare", compare, methods=["POST"]),
         Route("/metrics", metrics),
     ]
     if (dist_dir / "assets").exists():
